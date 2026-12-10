@@ -1,0 +1,78 @@
+-- StockControl: initial schema. Run in Supabase SQL Editor.
+create extension if not exists pgcrypto;
+create type public.app_role as enum ('manager','storekeeper','procurement','employee');
+create type public.movement_type as enum ('receipt','issue','writeoff','return','transfer_in','transfer_out','adjustment');
+create table public.profiles(id uuid primary key references auth.users(id) on delete cascade, full_name text not null default '', role public.app_role not null default 'employee', created_at timestamptz not null default now());
+create table public.warehouses(id uuid primary key default gen_random_uuid(), name text not null unique, address text not null default '', created_at timestamptz not null default now());
+create table public.categories(id uuid primary key default gen_random_uuid(), name text not null unique);
+create table public.products(id uuid primary key default gen_random_uuid(), category_id uuid references public.categories, name text not null, sku text not null unique, barcode text unique, unit text not null default 'шт.', photo_url text, created_at timestamptz not null default now());
+create table public.product_costs(product_id uuid primary key references public.products on delete cascade, purchase_price numeric(14,2) not null default 0 check(purchase_price>=0), updated_at timestamptz not null default now());
+create table public.stock_balances(id uuid primary key default gen_random_uuid(), product_id uuid not null references public.products, warehouse_id uuid not null references public.warehouses, quantity numeric(14,3) not null default 0 check(quantity>=0), min_quantity numeric(14,3) not null default 0 check(min_quantity>=0), location text not null default '', version bigint not null default 0, unique(product_id,warehouse_id));
+create type public.request_status as enum ('new','approved','rejected','issued');
+create table public.requests(id uuid primary key default gen_random_uuid(), employee_id uuid not null references public.profiles, status public.request_status not null default 'new', comment text not null default '', created_at timestamptz not null default now());
+create table public.request_items(id uuid primary key default gen_random_uuid(), request_id uuid not null references public.requests on delete cascade, product_id uuid not null references public.products, quantity numeric(14,3) not null check(quantity>0));
+create table public.suppliers(id uuid primary key default gen_random_uuid(), name text not null, contact_name text not null default '', phone text not null default '', email text not null default '');
+create type public.purchase_status as enum ('draft','ordered','partially_received','received','cancelled');
+create table public.purchase_orders(id uuid primary key default gen_random_uuid(), supplier_id uuid not null references public.suppliers, warehouse_id uuid not null references public.warehouses, status public.purchase_status not null default 'draft', expected_at date, created_at timestamptz not null default now());
+create table public.purchase_items(id uuid primary key default gen_random_uuid(), order_id uuid not null references public.purchase_orders on delete cascade, product_id uuid not null references public.products, quantity numeric(14,3) not null check(quantity>0), received_quantity numeric(14,3) not null default 0 check(received_quantity>=0 and received_quantity<=quantity), unit_price numeric(14,2) not null check(unit_price>=0));
+create table public.stock_movements(id uuid primary key default gen_random_uuid(), operation_id text not null unique, product_id uuid not null references public.products, warehouse_id uuid not null references public.warehouses, type public.movement_type not null, quantity numeric(14,3) not null check(quantity>0), author_id uuid references public.profiles, reason text not null default '', created_at timestamptz not null default now());
+create table public.inventory_sessions(id uuid primary key default gen_random_uuid(), warehouse_id uuid not null references public.warehouses, created_by uuid references public.profiles, status text not null default 'draft' check(status in ('draft','submitted','approved','rejected')), created_at timestamptz not null default now(), approved_at timestamptz);
+create table public.inventory_items(id uuid primary key default gen_random_uuid(), session_id uuid not null references public.inventory_sessions on delete cascade, product_id uuid not null references public.products, system_quantity numeric(14,3) not null, actual_quantity numeric(14,3) not null check(actual_quantity>=0), unique(session_id,product_id));
+create table public.warehouse_access(user_id uuid references public.profiles on delete cascade, warehouse_id uuid references public.warehouses on delete cascade, primary key(user_id,warehouse_id));
+create table public.audit_log(id uuid primary key default gen_random_uuid(), actor_id uuid references public.profiles, action text not null, entity text not null, entity_id uuid, details jsonb not null default '{}', created_at timestamptz not null default now());
+create index stock_movements_product_date_idx on public.stock_movements(product_id,created_at);
+create index stock_movements_warehouse_date_idx on public.stock_movements(warehouse_id,created_at);
+create index requests_status_idx on public.requests(status);
+create or replace function public.current_role() returns public.app_role language sql stable security definer set search_path=public as $$ select role from public.profiles where id=auth.uid() $$;
+create or replace function public.apply_stock_movement(p_product_id uuid,p_warehouse_id uuid,p_type public.movement_type,p_quantity numeric,p_reason text,p_operation_id text)
+returns jsonb language plpgsql security definer set search_path=public as $$
+declare r public.stock_balances%rowtype; v_role public.app_role;
+begin
+ if auth.uid() is null then raise exception 'Необходима авторизация'; end if;
+ if p_quantity<=0 then raise exception 'Количество должно быть больше нуля'; end if;
+ select role into v_role from public.profiles where id=auth.uid();
+ if v_role not in ('manager','storekeeper') then raise exception 'Недостаточно прав для складской операции'; end if;
+ if exists(select 1 from public.stock_movements where operation_id=p_operation_id) then return jsonb_build_object('duplicate',true); end if;
+ insert into public.stock_balances(product_id,warehouse_id,quantity) values(p_product_id,p_warehouse_id,0) on conflict(product_id,warehouse_id) do nothing;
+ select * into r from public.stock_balances where product_id=p_product_id and warehouse_id=p_warehouse_id for update;
+ if p_type in ('issue','writeoff','transfer_out') then
+   if r.quantity<p_quantity then raise exception 'Недостаточно остатка: доступно %',r.quantity; end if;
+   update public.stock_balances set quantity=quantity-p_quantity,version=version+1 where id=r.id;
+ else
+   update public.stock_balances set quantity=quantity+p_quantity,version=version+1 where id=r.id;
+ end if;
+ insert into public.stock_movements(operation_id,product_id,warehouse_id,type,quantity,author_id,reason) values(p_operation_id,p_product_id,p_warehouse_id,p_type,p_quantity,auth.uid(),coalesce(p_reason,''));
+ return jsonb_build_object('success',true);
+end $$;
+alter table public.profiles enable row level security;
+alter table public.warehouses enable row level security;
+alter table public.categories enable row level security;
+alter table public.products enable row level security;
+alter table public.product_costs enable row level security;
+alter table public.stock_balances enable row level security;
+alter table public.stock_movements enable row level security;
+alter table public.suppliers enable row level security;
+alter table public.purchase_orders enable row level security;
+alter table public.purchase_items enable row level security;
+alter table public.requests enable row level security;
+alter table public.request_items enable row level security;
+alter table public.inventory_sessions enable row level security;
+alter table public.inventory_items enable row level security;
+alter table public.warehouse_access enable row level security;
+alter table public.audit_log enable row level security;
+create policy "profiles self and manager read" on public.profiles for select to authenticated using(id=auth.uid() or public.current_role()='manager');
+create policy "reference data read" on public.warehouses for select to authenticated using(true);
+create policy "categories read" on public.categories for select to authenticated using(true);
+create policy "products read" on public.products for select to authenticated using(true);
+create policy "balances read" on public.stock_balances for select to authenticated using(true);
+create policy "movements read manager storekeeper" on public.stock_movements for select to authenticated using(public.current_role() in ('manager','storekeeper'));
+create policy "suppliers read procurement manager" on public.suppliers for select to authenticated using(public.current_role() in ('manager','procurement'));
+create policy "orders read procurement manager" on public.purchase_orders for select to authenticated using(public.current_role() in ('manager','procurement'));
+create policy "purchase items read procurement manager" on public.purchase_items for select to authenticated using(public.current_role() in ('manager','procurement'));
+create policy "requests read own or manager" on public.requests for select to authenticated using(employee_id=auth.uid() or public.current_role() in ('manager','storekeeper'));
+create policy "request items read scoped" on public.request_items for select to authenticated using(exists(select 1 from public.requests r where r.id=request_id and (r.employee_id=auth.uid() or public.current_role() in ('manager','storekeeper'))));
+create policy "inventory read manager storekeeper" on public.inventory_sessions for select to authenticated using(public.current_role() in ('manager','storekeeper'));
+create policy "inventory items read manager storekeeper" on public.inventory_items for select to authenticated using(public.current_role() in ('manager','storekeeper'));
+create policy "access self or manager" on public.warehouse_access for select to authenticated using(user_id=auth.uid() or public.current_role()='manager');
+create policy "audit manager read" on public.audit_log for select to authenticated using(public.current_role()='manager');
+grant execute on function public.apply_stock_movement(uuid,uuid,public.movement_type,numeric,text,text) to authenticated;
